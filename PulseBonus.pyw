@@ -871,9 +871,10 @@ class HeroCard(QFrame):
 class Ring(QWidget):
     """Круговой прогресс с обратным отсчётом внутри."""
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, size: int = 204) -> None:
         super().__init__(parent)
-        self.setFixedSize(204, 204)
+        # рисуем всегда в логической сетке 204×204 и масштабируем под нужный размер
+        self.setFixedSize(int(size), int(size))
         self.left = 0.0
         self.total = float(DAY)
         self.state = "wait"
@@ -902,7 +903,12 @@ class Ring(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
+        scale = min(self.width(), self.height()) / 204.0
+        if scale <= 0:
+            return
+        if abs(scale - 1.0) > 1e-3:
+            p.scale(scale, scale)
+        w = h = 204.0
         cx, cy = w / 2.0, h / 2.0
         stroke = 10.0
         m = 20.0
@@ -1582,10 +1588,11 @@ class TitleBar(QFrame):
             lay.addWidget(snow)
         lay.addStretch(1)
 
+        self.btn_compact = self._btn("⤡", "titlebtn", "Компактный режим (Ctrl+M)", "Segoe UI Symbol", 13)
         self.btn_gear = self._btn("⚙", "titlebtn", "Настройки", "Segoe UI Symbol", 14)
         self.btn_min = self._btn("—", "titlebtn", "Свернуть", FONT, 16)
         self.btn_close = self._btn("✕", "closebtn", "Свернуть в трей", FONT, 11)
-        for b in (self.btn_gear, self.btn_min, self.btn_close):
+        for b in (self.btn_compact, self.btn_gear, self.btn_min, self.btn_close):
             lay.addWidget(b)
         self.btn_gear.setCheckable(True)
 
@@ -1834,6 +1841,124 @@ class GlassCard(QFrame):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QBrush(border), 1.1))
         p.drawRoundedRect(r, self._radius, self._radius)
+
+
+MINI_W = 204
+MINI_RING_SIZE = 150
+
+
+class MiniPanel(Backdrop):
+    """Компактный режим: только кольцо с отсчётом, строка статуса и кнопка получения.
+
+    Клик по панели (кроме кнопок) разворачивает окно, перетаскивание — двигает его.
+    """
+
+    expand_requested = Signal()
+    hide_requested = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedWidth(MINI_W)
+        self._press_global: QPoint | None = None
+        self._press_win: QPoint | None = None
+        self._dragged = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(0)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(2, 0, 0, 0)
+        top.setSpacing(6)
+        logo = QLabel()
+        if os.path.exists(ICON_PNG):
+            logo.setPixmap(QPixmap(ICON_PNG).scaled(18, 18, Qt.AspectRatioMode.KeepAspectRatio,
+                                                    Qt.TransformationMode.SmoothTransformation))
+        logo.setStyleSheet("background: transparent;")
+        top.addWidget(logo)
+        cap = QLabel("PULSE BONUS")
+        cap.setStyleSheet(f"color: {MUTED}; font: 600 8px '{FONT}'; background: transparent;")
+        top.addWidget(cap)
+        top.addStretch(1)
+        self.btn_expand = self._btn("⤢", "Развернуть окно (Ctrl+M)", "Segoe UI Symbol", 12, "titlebtn")
+        self.btn_expand.clicked.connect(self.expand_requested.emit)
+        self.btn_hide = self._btn("✕", "Свернуть в трей", FONT, 10, "closebtn")
+        self.btn_hide.clicked.connect(self.hide_requested.emit)
+        top.addWidget(self.btn_expand)
+        top.addWidget(self.btn_hide)
+        lay.addLayout(top)
+
+        lay.addSpacing(4)
+        self.ring = Ring(size=MINI_RING_SIZE)
+        lay.addWidget(self.ring, 0, Qt.AlignmentFlag.AlignHCenter)
+        lay.addSpacing(4)
+
+        self.status = QLabel("…")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status.setStyleSheet(f"color: {TEXT_DIM}; font: 10px '{FONT}'; background: transparent;")
+        lay.addWidget(self.status)
+        lay.addSpacing(8)
+
+        self.btn_claim = QPushButton("Забрать бонус")
+        self.btn_claim.setObjectName("primary")
+        self.btn_claim.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_claim.setMinimumHeight(34)
+        self.btn_claim.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_claim.hide()
+        lay.addWidget(self.btn_claim)
+
+        self.setToolTip("Клик — развернуть окно · перетаскивание — переместить")
+
+    def _btn(self, text: str, tip: str, family: str, size: int, kind: str) -> QPushButton:
+        b = QPushButton(text)
+        b.setObjectName(kind)
+        b.setFixedSize(24, 24)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setToolTip(tip)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        hover = "background: #3a1c2a; color: #ffb3c0;" if kind == "closebtn" else f"background: {MENU_HOVER}; color: #ffffff;"
+        b.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; border-radius: 7px; color: {MUTED};"
+            f" font: {size}px '{family}'; padding: 0; }}"
+            f"QPushButton:hover {{ {hover} }}"
+        )
+        return b
+
+    # клик — развернуть, перетаскивание — переместить (считаем по глобальным координатам,
+    # чтобы не зависеть от того, какой дочерний виджет принял нажатие)
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            win = self.window()
+            self._press_global = event.globalPosition().toPoint()
+            self._press_win = win.pos()
+            self._dragged = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._press_global is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            delta = event.globalPosition().toPoint() - self._press_global
+            if not self._dragged and abs(delta.x()) + abs(delta.y()) > 4:
+                self._dragged = True
+            if self._dragged and self._press_win is not None:
+                self.window().move(self._press_win + delta)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._press_global is not None:
+            dragged = self._dragged
+            self._press_global = None
+            self._press_win = None
+            self._dragged = False
+            if not dragged:
+                self.expand_requested.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class DragFrame(QFrame):
@@ -2417,6 +2542,9 @@ class MainWindow(QWidget):
         self.browser: BrowserPage | None = None
         self._browser_mode = False
         self._compact_pos: QPoint | None = None
+        self._mini_mode = False
+        self._last_mini_status = ""
+        self.mini: MiniPanel | None = None
         # корректный выход: ждём завершения фонового потока, не убивая его
         self._quitting = False
         self._quit_timer: QTimer | None = None
@@ -2476,6 +2604,7 @@ class MainWindow(QWidget):
         self.titlebar = TitleBar(self)
         root.addWidget(self.titlebar)
         self.titlebar.btn_gear.toggled.connect(self._toggle_settings)
+        self.titlebar.btn_compact.clicked.connect(self._enter_mini)
         self.titlebar.btn_min.clicked.connect(self.showMinimized)
         self.titlebar.btn_close.clicked.connect(self._hide_to_tray)
 
@@ -2778,6 +2907,23 @@ class MainWindow(QWidget):
                         border-radius: 0px; }}
             """
         )
+        self._build_mini()
+
+    def _build_mini(self) -> None:
+        """Создаёт (или пересоздаёт после смены темы) компактную панель."""
+        old = getattr(self, "mini", None)
+        if old is not None:
+            self.content_layout.removeWidget(old)
+            old.setParent(None)
+            old.deleteLater()
+        self.mini = MiniPanel()
+        self.mini.expand_requested.connect(self._exit_mini)
+        self.mini.hide_requested.connect(self._hide_to_tray)
+        self.mini.btn_claim.clicked.connect(self._mini_claim)
+        self.content_layout.addWidget(self.mini)
+        self.mini.setVisible(self._mini_mode)
+        self._last_mini_status = ""
+        self._sync_mini_action()
 
     def _build_tray(self) -> None:
         self.tray = None
@@ -2799,6 +2945,8 @@ class MainWindow(QWidget):
         self.act_status.setEnabled(False)
         self.act_open = QAction("Открыть", menu)
         self.act_open.triggered.connect(self._show_from_tray)
+        self.act_mini = QAction("Компактный режим", menu)
+        self.act_mini.triggered.connect(self._toggle_mini)
         self.act_claim = QAction("Забрать бонус сейчас", menu)
         self.act_claim.triggered.connect(self._claim_now)
         self.act_claim.setEnabled(False)
@@ -2811,6 +2959,7 @@ class MainWindow(QWidget):
         menu.addAction(self.act_status)
         menu.addSeparator()
         menu.addAction(self.act_open)
+        menu.addAction(self.act_mini)
         menu.addAction(self.act_claim)
         menu.addAction(self.act_poll)
         menu.addAction(self.act_site)
@@ -2846,9 +2995,97 @@ class MainWindow(QWidget):
             self.burst.raise_()
 
     def _show_window(self) -> None:
+        if self._mini_mode:
+            self._exit_mini()
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    # ------------------------------------------------------------ компактный режим
+    def _sync_mini_action(self) -> None:
+        act = getattr(self, "act_mini", None)
+        if act is not None:
+            act.setText("Развернуть окно" if self._mini_mode else "Компактный режим")
+
+    def _toggle_mini(self) -> None:
+        if self._mini_mode:
+            self._exit_mini()
+        else:
+            self._enter_mini()
+
+    def _enter_mini(self) -> None:
+        """Сворачивает окно в компактную панель с кольцом и кнопкой получения."""
+        if self._mini_mode or self._browser_mode or self._quitting or self.mini is None:
+            return
+        if self.titlebar.btn_gear.isChecked():
+            self.titlebar.btn_gear.setChecked(False)
+        self._mini_mode = True
+        self.container.hide()
+        self.mini.show()
+        self._sync_mini_action()
+        self._refresh_countdown()
+        QTimer.singleShot(0, self._fit)
+
+    def _exit_mini(self) -> None:
+        """Возвращает полное окно; остаётся там же, где стояла компактная панель."""
+        if not self._mini_mode:
+            return
+        self._mini_mode = False
+        self.mini.hide()
+        self.container.show()
+        self._sync_mini_action()
+        QTimer.singleShot(0, self._fit)
+        if self.isVisible():
+            self.raise_()
+            self.activateWindow()
+
+    def _mini_claim(self) -> None:
+        if self.snapshot.get("need_login"):
+            self._open_external(URL)
+        elif self.snapshot.get("can_claim"):
+            self._claim_now()
+
+    def _mini_status_text(self) -> str:
+        snap = self.snapshot
+        if snap.get("need_login"):
+            return "Нужен вход на pulsevisuals.pro"
+        if self._claiming_ui or snap.get("claiming"):
+            return "Забираю бонус…"
+        if snap.get("claim_error"):
+            return "Не получен · повторю сам"
+        if snap.get("error"):
+            return "Нет связи · повторю сам"
+        if snap.get("can_claim"):
+            return "Бонус готов к получению"
+        if snap.get("claimed_today") and not snap.get("next_at"):
+            return "Сегодняшний бонус получен"
+        if not snap.get("next_at"):
+            return "Жду данные о таймере"
+        auto = (snap.get("settings") or {}).get("auto_claim", True)
+        return "Автополучение включено" if auto else "Автополучение выключено"
+
+    def _apply_mini(self, snap: dict) -> None:
+        """Кнопка компактной панели: «Забрать бонус» / «Войти в Chrome» / «Забираю…»."""
+        mini = self.mini
+        if mini is None:
+            return
+        need_login = bool(snap.get("need_login"))
+        claiming = self._claiming_ui or bool(snap.get("claiming"))
+        can_claim = bool(snap.get("can_claim")) and not claiming
+        if need_login:
+            text, enabled, show = "Войти в Chrome", True, True
+        elif claiming:
+            text, enabled, show = "Забираю бонус…", False, True
+        elif can_claim:
+            text, enabled, show = "Забрать бонус", True, True
+        else:
+            text, enabled, show = "Забрать бонус", False, False
+        changed = mini.btn_claim.isHidden() == show or mini.btn_claim.text() != text
+        mini.btn_claim.setText(text)
+        mini.btn_claim.setEnabled(enabled)
+        mini.btn_claim.setVisible(show)
+        if changed and self._mini_mode:
+            QTimer.singleShot(0, self._fit)
 
     # ------------------------------------------------------------ встроенный браузер
     def _open_browser(self, url: str) -> None:
@@ -2859,6 +3096,8 @@ class MainWindow(QWidget):
         if not qu.isValid() or (qu.scheme() or "").lower() != "https" or not _host_allowed(qu):
             return  # только https на pulsevisuals.pro: http/file:/javascript:/data:/чужие хосты не открываем
         url = qu.toString()
+        if self._mini_mode:
+            self._exit_mini()
         if self.burst is not None:
             self.burst.stop()
         try:
@@ -3022,11 +3261,15 @@ class MainWindow(QWidget):
         self.snow = None
         self._history_sig = None
         self._build_ui()
+        if self._mini_mode:
+            # тема сменилась в компактном режиме — остаёмся в нём, полное окно скрыто
+            self.container.hide()
+            self.mini.show()
         self._apply_snapshot(self.snapshot, initial=True)
         self.titlebar.btn_gear.blockSignals(True)
-        self.titlebar.btn_gear.setChecked(keep_settings)
+        self.titlebar.btn_gear.setChecked(keep_settings and not self._mini_mode)
         self.titlebar.btn_gear.blockSignals(False)
-        self._toggle_settings(keep_settings)
+        self._toggle_settings(keep_settings and not self._mini_mode)
 
     def _toggle_settings(self, checked: bool) -> None:
         self.settings_panel.setVisible(checked)
@@ -3037,6 +3280,14 @@ class MainWindow(QWidget):
         QTimer.singleShot(0, self._fit)
 
     def _fit(self) -> None:
+        # компактный режим: узкая панель по высоте содержимого (кольцо + статус + кнопка)
+        if self._mini_mode and self.mini is not None:
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+            self.setFixedWidth(MINI_W)
+            self.resize(MINI_W, self.mini.sizeHint().height())
+            QTimer.singleShot(0, self._clamp_to_screen)
+            return
         # adjustSize() у окон режет высоту до 2/3 экрана, поэтому берём sizeHint напрямую
         scr = self.screen() or QApplication.primaryScreen()
         max_h = scr.availableGeometry().height() - 16 if scr is not None else 10 ** 6
@@ -3132,7 +3383,7 @@ class MainWindow(QWidget):
             QDesktopServices.openUrl(u)
 
     def _toggle_history(self) -> None:
-        if self._browser_mode:
+        if self._browser_mode or self._mini_mode:
             return
         self._hist_expanded = not self._hist_expanded
         self._history_sig = None
@@ -3155,7 +3406,7 @@ class MainWindow(QWidget):
 
     def _play_burst(self, power: int) -> None:
         """Салют над кольцом при получении награды; не играет, если окно свёрнуто/скрыто."""
-        if self._quitting or self._browser_mode or not self.isVisible() or self.isMinimized():
+        if self._quitting or self._browser_mode or self._mini_mode or not self.isVisible() or self.isMinimized():
             return
         if getattr(self, "burst", None) is None or getattr(self, "ring", None) is None:
             return
@@ -3455,6 +3706,12 @@ class MainWindow(QWidget):
         else:
             state = "wait"
         self.ring.set_values(left, state)
+        if self.mini is not None:
+            self.mini.ring.set_values(left, state)
+            mtext = self._mini_status_text()
+            if mtext != self._last_mini_status:
+                self._last_mini_status = mtext
+                self.mini.status.setText(mtext)
         self._render_claim_button(left)
         if time.time() < self._footer_flash_until and self._footer_flash:
             text = self._footer_flash
@@ -3488,6 +3745,7 @@ class MainWindow(QWidget):
             self.btn_claim.set_shimmer(False)
         if self.tray is not None and not claiming:
             self.act_claim.setEnabled(bool(snap.get("can_claim")))
+        self._apply_mini(snap)
 
     # ------------------------------------------------------------ горячие клавиши (когда фокус не во встроенном браузере)
     def keyPressEvent(self, event) -> None:  # noqa: N802
@@ -3496,6 +3754,8 @@ class MainWindow(QWidget):
         if key == Qt.Key.Key_Escape:
             if self._browser_mode:
                 self._close_browser()
+            elif self._mini_mode:
+                self._exit_mini()
             elif self.titlebar.btn_gear.isChecked():
                 self.titlebar.btn_gear.setChecked(False)
             event.accept()
@@ -3511,6 +3771,11 @@ class MainWindow(QWidget):
             return
         if ctrl and key == Qt.Key.Key_Comma:
             self.titlebar.btn_gear.setChecked(not self.titlebar.btn_gear.isChecked())
+            event.accept()
+            return
+        if ctrl and key == Qt.Key.Key_M:
+            if not self._browser_mode:
+                self._toggle_mini()
             event.accept()
             return
         if ctrl and int(Qt.Key.Key_1) <= key <= int(Qt.Key.Key_9):
