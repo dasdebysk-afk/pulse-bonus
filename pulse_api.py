@@ -4,14 +4,60 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
 BASE = "https://pulsevisuals.pro/api"
+ALLOWED_HOST = "pulsevisuals.pro"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
+
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024   # ответы API маленькие; всё больше — подозрительно
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-\.=+/~]{1,8192}$")
+_PATH_RE = re.compile(r"^/[A-Za-z0-9_\-./]+$")
+
+
+def is_safe_token(value: Any) -> bool:
+    """True, если значение безопасно класть в заголовок/тело запроса как токен.
+
+    Отсекает переводы строк (инъекция заголовков), пробелы, кавычки, не-ASCII и гигантские строки.
+    """
+    return isinstance(value, str) and bool(_TOKEN_RE.match(value))
+
+
+def sanitize_token(value: Any) -> str:
+    """Возвращает токен как есть, если он безопасен, иначе пустую строку."""
+    return value if is_safe_token(value) else ""
+
+
+def validate_path(path: Any) -> str:
+    """Проверяет путь API: только относительный '/...' без схемы, хоста, '..' и пробелов."""
+    if not isinstance(path, str) or not path:
+        raise ValueError("некорректный путь API")
+    if path.startswith("//") or "://" in path or "\\" in path or ".." in path or not _PATH_RE.match(path):
+        raise ValueError("некорректный путь API")
+    return path
+
+
+def _check_endpoint(url: str) -> str:
+    """Страховка: запросы уходят только на https://pulsevisuals.pro."""
+    parts = urlsplit(url)
+    if parts.scheme != "https" or (parts.hostname or "").lower() != ALLOWED_HOST:
+        raise ValueError("запрос заблокирован: недопустимый адрес")
+    return url
+
+
+def _too_large(resp: Any) -> bool:
+    """True, если сервер заявляет ответ больше допустимого."""
+    try:
+        headers = getattr(resp, "headers", None) or {}
+        value = headers.get("content-length") or headers.get("Content-Length")
+        return value is not None and int(str(value).strip()) > MAX_RESPONSE_BYTES
+    except (TypeError, ValueError):
+        return False
 
 # результат попытки обновить токены (try_refresh)
 REFRESH_OK = "ok"              # токен получен
@@ -34,8 +80,8 @@ class ApiError(RuntimeError):
 
 class PulseApi:
     def __init__(self, access: str = "", refresh: str = "", timeout: Any = (5.0, 15.0)) -> None:
-        self.access = access or ""
-        self.refresh = refresh or ""
+        self.access = sanitize_token(access)
+        self.refresh = sanitize_token(refresh)
         self.timeout = timeout
         self.session = self._new_session()
 
@@ -43,6 +89,9 @@ class PulseApi:
     @staticmethod
     def _new_session() -> requests.Session:
         session = requests.Session()
+        # не доверяем переменным окружения (HTTP_PROXY/HTTPS_PROXY, .netrc): только прямой HTTPS
+        session.trust_env = False
+        session.verify = True
         session.headers.update({
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
@@ -62,13 +111,15 @@ class PulseApi:
     def _request(self, method: str, path: str, *, json_body: Any = None,
                  params_override: dict | None = None,
                  auth: bool = True, _retry: bool = True, _auth: bool = True) -> Any:
+        validate_path(path)
+        url = _check_endpoint(BASE + path)
         headers = {}
-        if auth and self.access:
+        if auth and is_safe_token(self.access):
             headers["Authorization"] = f"Bearer {self.access}"
         try:
             resp = self.session.request(
-                method, BASE + path, json=json_body, params=params_override,
-                headers=headers, timeout=self.timeout,
+                method, url, json=json_body, params=params_override,
+                headers=headers, timeout=self.timeout, allow_redirects=False,
             )
         except requests.RequestException as exc:
             # GET после сна/смены сети один раз повторяем со свежим соединением;
@@ -79,6 +130,11 @@ class PulseApi:
                 return self._request(method, path, json_body=json_body, params_override=params_override,
                                      auth=auth, _retry=False, _auth=_auth)
             raise ApiError(f"нет связи с сайтом: {exc}", 0) from exc
+        if 300 <= resp.status_code < 400:
+            # API не должно редиректить; переход на другой адрес — попытка увести сессию
+            raise ApiError(f"неожиданный редирект (HTTP {resp.status_code})", resp.status_code, None)
+        if _too_large(resp):
+            raise ApiError("слишком большой ответ API", resp.status_code, None)
         data: Any
         try:
             data = resp.json()
@@ -100,13 +156,18 @@ class PulseApi:
 
     def try_refresh(self) -> str:
         """Обновляет access по refresh. Возвращает REFRESH_OK / REFRESH_REJECTED / REFRESH_NETWORK / REFRESH_NONE."""
-        if not self.refresh:
+        if not is_safe_token(self.refresh):
             return REFRESH_NONE
         try:
             resp = self.session.post(
-                BASE + "/auth/refresh", json={"refreshToken": self.refresh}, timeout=self.timeout,
+                _check_endpoint(BASE + "/auth/refresh"), json={"refreshToken": self.refresh},
+                timeout=self.timeout, allow_redirects=False,
             )
         except requests.RequestException:
+            return REFRESH_NETWORK
+        if 300 <= resp.status_code < 400:
+            return REFRESH_NETWORK
+        if _too_large(resp):
             return REFRESH_NETWORK
         if resp.status_code in (408, 425, 429) or resp.status_code >= 500:
             # таймаут/rate limit/сбой сайта — это не «сессия мертва»
@@ -127,10 +188,10 @@ class PulseApi:
         nested = payload.get("data")
         src = nested if isinstance(nested, dict) and nested.get("token") else payload
         token = src.get("token")
-        if not token:
+        if not is_safe_token(token):
             return REFRESH_REJECTED
         self.access = token
-        if src.get("refreshToken"):
+        if is_safe_token(src.get("refreshToken")):
             self.refresh = src["refreshToken"]
         return REFRESH_OK
 

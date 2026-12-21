@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from pulse_api import (
-    ApiError, PulseApi, card_is_paid, pick_card_index,
+    ApiError, PulseApi, card_is_paid, is_safe_token, pick_card_index, sanitize_token,
     REFRESH_NETWORK, REFRESH_OK, REFRESH_REJECTED,
 )
 
@@ -40,6 +40,11 @@ DEFAULT_SETTINGS = {
     "start_minimized": True,
     "theme": "violet",
 }
+
+_BOOL_SETTINGS = ("auto_claim", "notify", "sound", "start_minimized")
+_THEME_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
+MAX_HISTORY_STORED = 50
+MAX_STATE_FILE_BYTES = 256 * 1024
 
 
 # ------------------------------------------------------------------ утилиты
@@ -167,9 +172,19 @@ def _make_blob(data: bytes):
     return _DataBlob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
 
 
+class SecretsError(RuntimeError):
+    """Не удалось зашифровать секреты. Наружу не глотаем: открытым текстом токены не пишем."""
+
+
+SECRETS_MAGIC = b"PB2\x00"       # версия формата secrets.dat (дальше — DPAPI-блоб)
+MAX_TOKEN_FILE_BYTES = 64 * 1024
+
+
 def dpapi_protect(data: bytes, entropy: bytes) -> bytes:
     if os.name != "nt":
         return data
+    blob_out = None
+    kernel32 = None
     try:
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
@@ -180,13 +195,17 @@ def dpapi_protect(data: bytes, entropy: bytes) -> bytes:
             ctypes.byref(blob_in), None, ctypes.byref(blob_ent), None, None, 0x01, ctypes.byref(blob_out),
         )
         if not ok:
-            return data
+            raise SecretsError("CryptProtectData: ошибка шифрования")
         try:
             return ctypes.string_at(blob_out.pbData, blob_out.cbData)
         finally:
-            kernel32.LocalFree(blob_out.pbData)
-    except Exception:
-        return data
+            if blob_out.pbData:
+                kernel32.LocalFree(blob_out.pbData)
+    except SecretsError:
+        raise
+    except Exception as exc:
+        # никакого fallback на открытый текст: при сбое DPAPI сохранение секретов отменяется
+        raise SecretsError(str(exc)) from exc
 
 
 def dpapi_unprotect(data: bytes, entropy: bytes) -> bytes:
@@ -211,8 +230,57 @@ def dpapi_unprotect(data: bytes, entropy: bytes) -> bytes:
         return b""
 
 
+# ------------------------------------------------------------------ безопасная запись файлов
+def _restrict_acl(path: str) -> None:
+    """Best-effort: доступ к файлу только текущему пользователю Windows (или 0600 вне Windows)."""
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return
+    try:
+        import subprocess
+        user = os.environ.get("USERNAME") or ""
+        domain = os.environ.get("USERDOMAIN") or ""
+        if not user:
+            return
+        who = f"{domain}\\{user}" if domain else user
+        subprocess.run(
+            ["icacls", path, "/inheritance:r", "/grant:r", f"{who}:F"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=5, check=False,
+        )
+    except Exception:
+        pass
+
+
+def _atomic_write_bytes(path: str, data: bytes) -> None:
+    """Атомарная запись: tmp (0600) → fsync → replace; при сбое tmp удаляется, старый файл цел."""
+    tmp = path + ".tmp"
+    new_file = not os.path.exists(path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if new_file:
+        _restrict_acl(path)
+
+
 # ------------------------------------------------------------------ чтение сессии из браузеров
 _JWT_RE = rb"(eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]{10,})"
+MAX_BROWSER_PROFILES = 16
+MAX_BROWSER_FILES = 64
+MAX_SCAN_FILE_MB = 12.0
 
 
 def _browser_roots() -> list[str]:
@@ -236,35 +304,82 @@ def _browser_roots() -> list[str]:
     return roots
 
 
+def _is_reparse(path: str) -> bool:
+    """True для символических ссылок и junction/reparse point (чтобы не читать файлы за пределами профиля)."""
+    try:
+        if os.path.islink(path):
+            return True
+        if os.name == "nt":
+            attrs = os.stat(path, follow_symlinks=False).st_file_attributes  # type: ignore[attr-defined]
+            return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    except (OSError, AttributeError):
+        return True
+    return False
+
+
+def _inside(path: str, root: str) -> bool:
+    """Файл физически лежит внутри root (после раскрытия ссылок)."""
+    try:
+        real_path = os.path.normcase(os.path.realpath(path))
+        real_root = os.path.normcase(os.path.realpath(root))
+        return os.path.commonpath([real_path, real_root]) == real_root
+    except (OSError, ValueError):
+        return False
+
+
 def scan_browser_tokens(max_file_mb: float = 12.0) -> list[dict]:
-    """Ищет JWT-кандидатов (refresh/access) в Local Storage Chromium-браузеров."""
+    """Ищет JWT-кандидатов (refresh/access) в Local Storage Chromium-браузеров.
+
+    Читает только обычные файлы *.log/*.ldb внутри профилей браузеров: без ссылок/reparse-точек,
+    с ограничением на размер файла, число профилей и файлов.
+    """
+    try:
+        limit_mb = min(float(max_file_mb), MAX_SCAN_FILE_MB)
+    except (TypeError, ValueError):
+        limit_mb = MAX_SCAN_FILE_MB
     found: list[dict] = []
     seen_refresh: set[str] = set()
+    profiles_checked = 0
+    files_checked = 0
     for root in _browser_roots():
+        if _is_reparse(root):
+            continue
         profile_dirs: list[str] = []
         try:
-            entries = os.listdir(root)
+            entries = sorted(os.listdir(root))[:64]
         except OSError:
             continue
         for name in entries:
             full = os.path.join(root, name)
+            if _is_reparse(full) or not os.path.isdir(full):
+                continue
             if os.path.isdir(os.path.join(full, "Local Storage", "leveldb")):
                 profile_dirs.append(full)
         # Opera хранит профиль сразу в корне
         if os.path.isdir(os.path.join(root, "Local Storage", "leveldb")):
             profile_dirs.append(root)
         for prof in profile_dirs:
+            if profiles_checked >= MAX_BROWSER_PROFILES:
+                break
+            profiles_checked += 1
             ls_dir = os.path.join(prof, "Local Storage", "leveldb")
+            if _is_reparse(ls_dir):
+                continue
             try:
                 files = sorted(glob.glob(os.path.join(ls_dir, "*.log")) + glob.glob(os.path.join(ls_dir, "*.ldb")))
             except OSError:
                 continue
             for path in files:
+                if files_checked >= MAX_BROWSER_FILES:
+                    break
+                files_checked += 1
                 try:
-                    if os.path.getsize(path) > max_file_mb * 1024 * 1024:
+                    if _is_reparse(path) or not _inside(path, ls_dir):
+                        continue
+                    if os.path.getsize(path) > limit_mb * 1024 * 1024:
                         continue
                     with open(path, "rb") as fh:
-                        data = fh.read()
+                        data = fh.read(int(limit_mb * 1024 * 1024) + 1)
                 except OSError:
                     continue
                 if b"refreshToken" not in data and b"pulsevisuals" not in data:
@@ -272,7 +387,7 @@ def scan_browser_tokens(max_file_mb: float = 12.0) -> list[dict]:
                 # refresh-токен: ключ "refreshToken" и рядом JWT
                 for m in re.finditer(rb"refreshToken[^\x00]{0,32}?" + _JWT_RE, data):
                     token = m.group(1).decode("ascii", "ignore")
-                    if token not in seen_refresh:
+                    if is_safe_token(token) and token not in seen_refresh:
                         seen_refresh.add(token)
                         found.append({"access": "", "refresh": token, "source": os.path.basename(path)})
                 # access-токен: ключ "token" (не "refreshToken") и рядом JWT
@@ -281,7 +396,7 @@ def scan_browser_tokens(max_file_mb: float = 12.0) -> list[dict]:
                     payload = _b64json(token.split(".")[1])
                     if "exp" not in payload:
                         continue
-                    if token not in seen_refresh:
+                    if is_safe_token(token) and token not in seen_refresh:
                         seen_refresh.add(token)
                         found.append({"access": token, "refresh": "", "source": os.path.basename(path)})
     return found
@@ -296,6 +411,13 @@ class BonusEngine:
         self.api = PulseApi()
         self.entropy = b"pulse-bonus-freecode-v1"
         self.state: dict = self._default_state()
+        # файлы сессии и состояния — только для текущего пользователя (best-effort, один раз при старте)
+        for path in (self.secrets_path, self.state_path):
+            try:
+                if os.path.isfile(path):
+                    _restrict_acl(path)
+            except OSError:
+                pass
         self._load_state()
         self._log_cb = log
         self.last_error = ""
@@ -329,28 +451,84 @@ class BonusEngine:
             "cards": [False, False, False],
             "claimed_today_at": None,
             "claimed_today_text": "",
+            "autostart_touched": False,
         }
+
+    @staticmethod
+    def _sanitize_settings(raw: Any) -> dict:
+        """Только известные настройки с правильными типами; чужие/битые значения — по умолчанию."""
+        settings = dict(DEFAULT_SETTINGS)
+        if not isinstance(raw, dict):
+            return settings
+        for key in _BOOL_SETTINGS:
+            if isinstance(raw.get(key), bool):
+                settings[key] = raw[key]
+        theme = raw.get("theme")
+        if isinstance(theme, str) and _THEME_RE.match(theme):
+            settings["theme"] = theme
+        return settings
+
+    @staticmethod
+    def _sanitize_state(raw: dict) -> dict:
+        """Приводит state.json к известной схеме: отбрасывает лишнее и битые типы."""
+        def _num(value: Any) -> float | int | None:
+            return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+        def _text(value: Any, limit: int = 500) -> str:
+            return value[:limit] if isinstance(value, str) else ""
+
+        clean = BonusEngine._default_state()
+        clean["settings"] = BonusEngine._sanitize_settings(raw.get("settings"))
+        clean["next_at"] = _num(raw.get("next_at"))
+        clean["last_claim_at"] = _num(raw.get("last_claim_at"))
+        clean["claimed_today_at"] = _num(raw.get("claimed_today_at"))
+        clean["last_reward"] = _text(raw.get("last_reward"))
+        clean["claimed_today_text"] = _text(raw.get("claimed_today_text"))
+        clean["balance"] = _num(raw.get("balance"))
+        cards = raw.get("cards")
+        if isinstance(cards, list) and len(cards) == 3 and all(isinstance(c, bool) for c in cards):
+            clean["cards"] = list(cards)
+        history: list[dict] = []
+        raw_history = raw.get("history")
+        if isinstance(raw_history, list):
+            for item in raw_history[:MAX_HISTORY_STORED]:
+                if not isinstance(item, dict):
+                    continue
+                history.append({
+                    "ts": _num(item.get("ts")),
+                    "text": _text(item.get("text")),
+                    "rarity": _text(item.get("rarity"), 64),
+                })
+        clean["history"] = history
+        if isinstance(raw.get("can_claim"), bool):
+            clean["can_claim"] = raw["can_claim"]
+        for key in ("paid_opens", "history_total"):
+            value = raw.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                clean[key] = value
+        notified = raw.get("ready_notified_for")
+        if isinstance(notified, (int, float)) and not isinstance(notified, bool):
+            clean["ready_notified_for"] = int(notified)
+        if isinstance(raw.get("last_claim_error"), str):
+            clean["last_claim_error"] = raw["last_claim_error"][:500]
+        clean["autostart_touched"] = raw.get("autostart_touched") is True
+        return clean
 
     def _load_state(self) -> None:
         try:
+            if os.path.getsize(self.state_path) > MAX_STATE_FILE_BYTES:
+                return
             with open(self.state_path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
             if isinstance(raw, dict):
-                settings = dict(DEFAULT_SETTINGS)
-                settings.update(raw.get("settings") or {})
-                base = self._default_state()
-                base.update(raw)
-                base["settings"] = settings
-                self.state = base
+                self.state = self._sanitize_state(raw)
         except Exception:
             pass
 
     def save(self) -> None:
         try:
-            tmp = self.state_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(self.state, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.state_path)
+            payload = json.dumps(self.state, ensure_ascii=False, indent=2).encode("utf-8")
+            _atomic_write_bytes(self.state_path, payload)
         except Exception:
             pass
 
@@ -359,34 +537,50 @@ class BonusEngine:
         return self.state["settings"]
 
     def update_setting(self, key: str, value: Any) -> None:
+        # только известные настройки и только с правильным типом
+        if key in _BOOL_SETTINGS:
+            if not isinstance(value, bool):
+                return
+        elif key == "theme":
+            if not isinstance(value, str) or not _THEME_RE.match(value):
+                return
+        else:
+            return
         self.state["settings"][key] = value
         self.save()
 
     # ---------------- токены ----------------
     def _load_tokens(self) -> None:
         try:
+            if os.path.getsize(self.secrets_path) > MAX_TOKEN_FILE_BYTES:
+                return
             with open(self.secrets_path, "rb") as fh:
-                raw = dpapi_unprotect(fh.read(), self.entropy)
+                stored = fh.read()
+            # новый формат — с магией; старые файлы (без магии) читаем как раньше
+            blob = stored[len(SECRETS_MAGIC):] if stored.startswith(SECRETS_MAGIC) else stored
+            raw = dpapi_unprotect(blob, self.entropy)
             if not raw:
                 return
             data = json.loads(raw.decode("utf-8"))
-            self.api.access = data.get("access") or ""
-            self.api.refresh = data.get("refresh") or ""
+            if not isinstance(data, dict):
+                return
+            self.api.access = sanitize_token(data.get("access"))
+            self.api.refresh = sanitize_token(data.get("refresh"))
             self._saved_tokens = (self.api.access, self.api.refresh)
         except Exception:
             pass
 
     def _save_tokens(self) -> None:
         try:
-            payload = json.dumps({"access": self.api.access, "refresh": self.api.refresh}).encode("utf-8")
-            blob = dpapi_protect(payload, self.entropy)
-            # атомарная запись: при сбое не оставляем обрезанный/пустой файл с сессией
-            tmp = self.secrets_path + ".tmp"
-            with open(tmp, "wb") as fh:
-                fh.write(blob)
-            os.replace(tmp, self.secrets_path)
+            payload = json.dumps(
+                {"access": sanitize_token(self.api.access), "refresh": sanitize_token(self.api.refresh)}
+            ).encode("utf-8")
+            # dpapi_protect при сбое бросает SecretsError: открытым текстом токены не пишем
+            blob = SECRETS_MAGIC + dpapi_protect(payload, self.entropy)
+            _atomic_write_bytes(self.secrets_path, blob)
             self._saved_tokens = (self.api.access, self.api.refresh)
         except Exception:
+            # не удалось зашифровать/записать — оставляем прежний файл как есть
             pass
 
     def _persist_if_changed(self) -> None:

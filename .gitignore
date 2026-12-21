@@ -11,8 +11,14 @@ __pycache__/
 *.py[cod]
 *.pyo
 
+# Результаты сборки exe (Nuitka)
+build/
+build_log.txt
+dist/
+
 # Локальные мелочи
 *.log
 *.tmp
+*.bak
 .venv/
 venv/

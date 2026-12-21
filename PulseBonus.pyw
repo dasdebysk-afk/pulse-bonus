@@ -8,9 +8,11 @@
 """
 from __future__ import annotations
 
+import html
 import math
 import os
 import random
+import subprocess
 import sys
 import threading
 import time
@@ -39,7 +41,11 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from pulse_engine import BonusEngine, DAY, fmt_hms, fmt_money, RARITY_RU, HISTORY_LIMIT
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    # собранный exe: state.json, secrets.dat, webprofile и assets лежат рядом с ним
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(BASE_DIR, "assets")
 ICON_PATH = os.path.join(ASSETS, "icon.ico")
 ICON_PNG = os.path.join(ASSETS, "icon.png")
@@ -258,12 +264,13 @@ apply_theme("violet")
 
 # ====================================================================== автозапуск
 def autostart_command() -> str:
+    # list2cmdline корректно экранирует пробелы и кавычки в пути (правила MS C runtime)
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}" --minimized'
+        return subprocess.list2cmdline([sys.executable, "--minimized"])
     exe = sys.executable
     pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
     runner = pyw if os.path.exists(pyw) else exe
-    return f'"{runner}" "{os.path.abspath(__file__)}" --minimized'
+    return subprocess.list2cmdline([runner, os.path.abspath(__file__), "--minimized"])
 
 
 def _winreg():
@@ -1473,13 +1480,17 @@ class HistoryRow(QWidget):
         self.tile = QLabel("₽")
         self.tile.setFixedSize(26, 26)
         self.tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # текст награды приходит с сервера — только как обычный текст, без rich text/HTML
         self.text = QLabel("")
+        self.text.setTextFormat(Qt.TextFormat.PlainText)
         self.text.setStyleSheet(f"color: {TEXT}; font: 600 12px '{FONT}'; background: transparent;")
         self.badge = QLabel("")
+        self.badge.setTextFormat(Qt.TextFormat.PlainText)
         self.badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.badge.setFixedHeight(18)
         self.badge.setStyleSheet("background: transparent;")
         self.when = QLabel("")
+        self.when.setTextFormat(Qt.TextFormat.PlainText)
         self.when.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.when.setStyleSheet(f"color: {MUTED}; font: 11px '{FONT}'; background: transparent;")
         lay.addWidget(self.tile)
@@ -1622,6 +1633,7 @@ class StatusPill(QFrame):
         self.dot.setFixedSize(7, 7)
         self.dot.setStyleSheet(f"background: {MUTED}; border-radius: 3px;")
         self.label = QLabel("Загрузка…")
+        self.label.setTextFormat(Qt.TextFormat.PlainText)  # сюда попадает claim_error с сайта
         self.label.setStyleSheet(f"color: {TEXT_DIM}; font: 11px '{FONT}'; background: transparent;")
         lay.addWidget(self.dot)
         lay.addWidget(self.label)
@@ -1848,6 +1860,21 @@ class DragFrame(QFrame):
 
 WEB_SCHEMES = ("http", "https")
 
+# Домен приложения и его поддомены: только их пускаем в основное окно и во внешний браузер.
+ALLOWED_DOMAIN = "pulsevisuals.pro"
+
+
+def _host_allowed(url) -> bool:
+    """True, если хост URL — pulsevisuals.pro или его поддомен (*.pulsevisuals.pro)."""
+    try:
+        qurl = url if isinstance(url, QUrl) else QUrl(str(url or ""))
+        host = (qurl.host() or "").strip().lower().rstrip(".")
+    except Exception:
+        return False
+    if not host:
+        return False
+    return host == ALLOWED_DOMAIN or host.endswith("." + ALLOWED_DOMAIN)
+
 
 class WebRequestGuard(QWebEngineUrlRequestInterceptor):
     """Пропускает только http(s) и безопасные встроенные схемы.
@@ -1893,6 +1920,19 @@ def harden_web_settings(settings: QWebEngineSettings) -> None:
             settings.setAttribute(attr, False)
         except Exception:
             pass
+    # автозаполнение/сохранение паролей: в разных сборках Qt атрибут называется по-разному или отсутствует
+    for name in ("AutofillEnabled",):
+        attr = getattr(wa, name, None)
+        if attr is not None:
+            try:
+                settings.setAttribute(attr, False)
+            except Exception:
+                pass
+    # WebRTC не должен раскрывать локальные IP-адреса
+    try:
+        settings.setAttribute(wa.WebRTCPublicInterfacesOnly, True)
+    except Exception:
+        pass
 
 
 class WebPage(QWebEnginePage):
@@ -1931,14 +1971,18 @@ class WebPage(QWebEnginePage):
         return None
 
     def acceptNavigationRequest(self, url: QUrl, navigation_type, is_main_frame: bool) -> bool:  # noqa: N802
-        scheme = (url.scheme() or "").lower()
-        if is_main_frame:
-            # основное окно — только http/https (about:blank допускаем для пустой страницы)
-            if scheme in WEB_SCHEMES:
-                return True
-            return scheme == "about" and url.toString() == "about:blank"
-        # подкадры: сетевые схемы и обычные data/blob/about, без file:/qrc: и т.п.
-        return scheme in WEB_SCHEMES or scheme in ("data", "blob", "about")
+        try:
+            scheme = (url.scheme() or "").lower()
+            if is_main_frame:
+                # основное окно — только https на pulsevisuals.pro (и поддоменах)
+                # либо about:blank для пустой страницы; http и чужие хосты блокируем
+                if scheme == "about":
+                    return url.toString() == "about:blank"
+                return scheme == "https" and _host_allowed(url)
+            # подкадры: только https и безопасные встроенные data/blob/about, без http/file:/qrc:
+            return scheme == "https" or scheme in ("data", "blob", "about")
+        except Exception:
+            return False
 
 
 class BrowserPage(QFrame):
@@ -1987,6 +2031,7 @@ class BrowserPage(QFrame):
         self.dot = QLabel("●")
         self.dot.setStyleSheet(f"color: {GREEN}; font: 8px '{FONT}'; background: transparent;")
         self.addr_label = QLabel("pulsevisuals.pro")
+        self.addr_label.setTextFormat(Qt.TextFormat.PlainText)  # URL/заголовок страницы — не разметка
         self.addr_label.setStyleSheet(f"color: {TEXT_DIM}; font: 11px '{FONT}'; background: transparent;")
         al.addWidget(self.dot)
         al.addWidget(self.addr_label, 1)
@@ -2064,6 +2109,11 @@ class BrowserPage(QFrame):
             QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies
         )
         harden_web_settings(profile.settings())
+        # скачивание файлов из встроенного браузера запрещено полностью
+        try:
+            profile.downloadRequested.connect(self._deny_download)
+        except Exception:
+            pass
         self._guard = WebRequestGuard(profile)
         profile.setUrlRequestInterceptor(self._guard)
         self.profile = profile
@@ -2100,6 +2150,14 @@ class BrowserPage(QFrame):
         self._lay.addWidget(box, 1)
         self._error_box = box
         self._error_btn = retry
+
+    @staticmethod
+    def _deny_download(download) -> None:
+        """Любая попытка скачать файл из WebEngine отменяется: accept() не вызываем."""
+        try:
+            download.cancel()
+        except Exception:
+            pass
 
     def open(self, url: str) -> None:
         if self.view is None:
@@ -2166,11 +2224,13 @@ class BrowserPage(QFrame):
             self.view.reload()
 
     def _open_external(self) -> None:
-        # во внешний браузер отдаём только http(s): никаких file:/javascript: и т.п.
-        u = self.view.url() if self.view is not None else QUrl(URL)
-        if not u.isValid() or (u.scheme() or "").lower() not in WEB_SCHEMES:
+        # во внешний браузер отдаём только https на pulsevisuals.pro (и поддомены):
+        # никаких file:/javascript:/data: и чужих сайтов
+        u = self.view.url() if self.view is not None else QUrl()
+        if not (u.isValid() and (u.scheme() or "").lower() == "https" and _host_allowed(u)):
             u = QUrl(URL)
-        QDesktopServices.openUrl(u)
+        if u.isValid() and (u.scheme() or "").lower() == "https" and _host_allowed(u):
+            QDesktopServices.openUrl(u)
 
     def _on_url(self, url: QUrl) -> None:
         self._url = url.toString()
@@ -2183,8 +2243,9 @@ class BrowserPage(QFrame):
         self.btn_fwd.setEnabled(bool(hist and hist.canGoForward()))
 
     def _on_title(self, title: str) -> None:
-        t = (title or "").strip()
-        self.addr_label.setToolTip(t)
+        # заголовок задаёт сайт: экранируем, иначе setToolTip воспримет его как rich text
+        t = (title or "").strip()[:200]
+        self.addr_label.setToolTip(html.escape(t, quote=False) if t else "")
 
     def _on_progress(self, value: int) -> None:
         self._progress = value
@@ -2319,8 +2380,10 @@ class StatBox(GlassCard):
         cap = QLabel(caption.upper())
         cap.setStyleSheet(f"color: {MUTED}; font: 600 8px '{FONT}'; background: transparent;")
         self.value = QLabel("—")
+        self.value.setTextFormat(Qt.TextFormat.PlainText)  # баланс/награда приходят с сервера
         self.value.setStyleSheet(f"color: {TEXT}; font: 700 19px '{DIGITS}'; background: transparent;")
         self.sub = QLabel("")
+        self.sub.setTextFormat(Qt.TextFormat.PlainText)
         self.sub.setStyleSheet(f"color: {MUTED}; font: 10px '{FONT}'; background: transparent;")
         texts.addWidget(cap)
         texts.addWidget(self.value)
@@ -2430,6 +2493,7 @@ class MainWindow(QWidget):
         top.addWidget(top_title)
         top.addStretch(1)
         self.streak = QLabel("")
+        self.streak.setTextFormat(Qt.TextFormat.PlainText)
         self.streak.setStyleSheet(
             f"background: {STREAK_BG}; border: 1px solid {STREAK_BORDER};"
             f" border-radius: 10px; color: {STREAK_TEXT}; padding: 3px 9px;"
@@ -2571,6 +2635,7 @@ class MainWindow(QWidget):
         hcap.setStyleSheet(f"color: {MUTED}; font: 600 8px '{FONT}'; background: transparent;")
         hist_head.addWidget(hcap)
         self.hist_summary = QLabel("")
+        self.hist_summary.setTextFormat(Qt.TextFormat.PlainText)
         self.hist_summary.setStyleSheet(f"color: {FAINT}; font: 600 8px '{FONT}'; background: transparent;")
         self.hist_summary.hide()
         hist_head.addWidget(self.hist_summary)
@@ -2671,6 +2736,7 @@ class MainWindow(QWidget):
 
         # — подвал
         self.footer = QLabel("")
+        self.footer.setTextFormat(Qt.TextFormat.PlainText)
         self.footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.footer.setStyleSheet(f"color: {FAINT}; font: 10px '{FONT}'; background: transparent;")
         root.addSpacing(8)
@@ -2790,8 +2856,8 @@ class MainWindow(QWidget):
         if self._quitting:
             return
         qu = QUrl(url)
-        if not qu.isValid() or (qu.scheme() or "").lower() not in WEB_SCHEMES:
-            return  # только http(s): file:/javascript:/data: и т.п. не открываем
+        if not qu.isValid() or (qu.scheme() or "").lower() != "https" or not _host_allowed(qu):
+            return  # только https на pulsevisuals.pro: http/file:/javascript:/data:/чужие хосты не открываем
         url = qu.toString()
         if self.burst is not None:
             self.burst.stop()
@@ -3061,7 +3127,8 @@ class MainWindow(QWidget):
 
     def _open_external(self, url: str) -> None:
         u = QUrl(url)
-        if u.isValid() and (u.scheme() or "").lower() in WEB_SCHEMES:
+        # во внешний браузер — только https на pulsevisuals.pro (и поддомены)
+        if u.isValid() and (u.scheme() or "").lower() == "https" and _host_allowed(u):
             QDesktopServices.openUrl(u)
 
     def _toggle_history(self) -> None:
@@ -3460,22 +3527,43 @@ class MainWindow(QWidget):
 
 
 # ====================================================================== запуск
+# Переменные, которыми извне можно отключить песочницу или включить удалённую отладку WebEngine.
+_UNSAFE_QT_ENV = (
+    "QTWEBENGINE_REMOTE_DEBUGGING",
+    "QTWEBENGINE_REMOTE_DEBUGGING_PORT",
+    "QTWEBENGINE_DISABLE_SANDBOX",
+)
+
+
 def _harden_qt_env() -> None:
-    """Убирает включённую извне удалённую отладку WebEngine до старта Qt."""
-    os.environ.pop("QTWEBENGINE_REMOTE_DEBUGGING", None)
-    flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
-    if flags:
-        bad = ("--remote-debugging-port", "--remote-debugging-address", "--remote-allow-origins")
-        parts = flags.split()
-        kept = [f for f in parts if not f.lower().startswith(bad)]
-        if len(kept) != len(parts):
-            os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(kept)
+    """Убирает включённую извне удалённую отладку/отключение песочницы WebEngine до старта Qt."""
+    for name in _UNSAFE_QT_ENV:
+        os.environ.pop(name, None)
+    # приложение само QTWEBENGINE_CHROMIUM_FLAGS не выставляет, поэтому любые внешние флаги
+    # (--no-sandbox, --disable-web-security, --remote-debugging-port, --user-data-dir и т.п.)
+    # просто удаляем целиком — вместе с любыми их вариантами и регистром
+    os.environ.pop("QTWEBENGINE_CHROMIUM_FLAGS", None)
+
+
+def _instance_dir() -> str:
+    """Per-user каталог для лок-файла: %LOCALAPPDATA%\\PulseBonus (а не общий TEMP)."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(
+        os.path.expanduser("~"), "AppData", "Local"
+    )
+    path = os.path.join(base, "PulseBonus")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except Exception:
+        return BASE_DIR
+    return path
 
 
 def ensure_single_instance(app: QApplication) -> tuple[QLockFile | None, QLocalServer | None, bool]:
     """Возвращает (lock, server, shown_existing). Если лок не взят, просит первый экземпляр показать окно."""
-    lock = QLockFile(os.path.join(os.environ.get("TEMP", BASE_DIR), "PulseBonus.lock"))
-    lock.setStaleLockTime(0)
+    lock = QLockFile(os.path.join(_instance_dir(), "PulseBonus.lock"))
+    # зависший лок (битый PID/чужой хост) считается устаревшим через 30 секунд, а не вечно;
+    # живой процесс-владелец при этом распознаётся по PID и лок не отбирается
+    lock.setStaleLockTime(30000)
     if not lock.tryLock(100):
         # уже запущено — просим показать окно и выходим
         sock = QLocalSocket()
@@ -3537,13 +3625,18 @@ def main() -> int:
     if server is not None:
         def on_conn() -> None:
             want_show = False
-            while server.hasPendingConnections():
+            # не больше 8 соединений за вызов: защита UI-потока от флуда локальными сокетами;
+            # остальные в очереди обработаем следующим тиком цикла событий
+            for _ in range(8):
+                if not server.hasPendingConnections():
+                    break
                 conn = server.nextPendingConnection()
                 if conn is None:
                     continue
                 got = b""
-                for _ in range(3):
-                    if conn.waitForReadyRead(150):
+                # ждём коротко: второй экземпляр пишет "show" сразу, а молчащий сокет не должен вешать UI
+                for _ in range(2):
+                    if conn.waitForReadyRead(80):
                         chunk = bytes(conn.read(64))
                         got += chunk
                         if b"show" in got or len(got) >= 64 or not chunk:
@@ -3553,9 +3646,15 @@ def main() -> int:
                 # реагируем только на родную команду «show», прочий мусор игнорируем
                 if got.strip() == b"show":
                     want_show = True
-                conn.disconnectFromServer()
+                try:
+                    conn.disconnectFromServer()
+                except Exception:
+                    pass
+                conn.deleteLater()
             if want_show and not window._quitting:
                 window._show_window()
+            if server.hasPendingConnections():
+                QTimer.singleShot(0, on_conn)
         server.newConnection.connect(on_conn)
 
     worker.start()

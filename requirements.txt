@@ -1,0 +1,11 @@
+# Pulse Bonus — зависимости времени выполнения.
+# Проверено на Python 3.12.10 (Windows).
+# Установка: python -m pip install -r requirements.txt
+
+PySide6==6.12.0
+requests==2.34.2
+
+# Для сборки exe (build_exe.bat) нужен Nuitka >= 4.4.4 и MSVC Build Tools:
+#   python -m pip install "Nuitka>=4.4.4"
+# Nuitka в requirements.txt намеренно не включён: он нужен только сборщику,
+# а не пользователю, запускающему приложение из исходников.
