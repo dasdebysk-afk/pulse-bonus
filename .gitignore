@@ -11,10 +11,12 @@ __pycache__/
 *.py[cod]
 *.pyo
 
-# Результаты сборки exe (Nuitka)
+# Результаты сборки exe (Nuitka) и архивы релиза
 build/
 build_log.txt
 dist/
+release/
+update/
 
 # Локальные мелочи
 *.log

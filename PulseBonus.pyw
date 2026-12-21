@@ -40,8 +40,10 @@ from PySide6.QtWebEngineCore import (
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from pulse_engine import BonusEngine, DAY, fmt_hms, fmt_money, RARITY_RU, HISTORY_LIMIT
+import pulse_update
 
-if getattr(sys, "frozen", False):
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
     # собранный exe: state.json, secrets.dat, webprofile и assets лежат рядом с ним
     BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
 else:
@@ -366,13 +368,53 @@ class Worker(QThread):
             cmds, self._commands = self._commands, []
         return cmds
 
+    def _check_update(self, manual: bool) -> dict:
+        """Проверка последнего релиза на GitHub (выполняется в фоновом потоке)."""
+        try:
+            info = pulse_update.check_latest()
+        except pulse_update.UpdateError as exc:
+            return {"type": "update_check", "ok": False, "manual": manual, "message": str(exc)}
+        except Exception:  # noqa: BLE001
+            return {"type": "update_check", "ok": False, "manual": manual,
+                    "message": "Не удалось проверить обновления"}
+        return {"type": "update_check", "ok": True, "manual": manual, **info}
+
+    def _install_update(self, info) -> dict:
+        """Скачивает, проверяет и готовит обновление; запуск установки — уже после выхода приложения."""
+        if not FROZEN:
+            return {"type": "update_error", "message": "Обновление доступно только для exe-сборки"}
+        if not isinstance(info, dict):
+            return {"type": "update_error", "message": "Нет данных об обновлении"}
+        total = info.get("size") if isinstance(info.get("size"), int) else 0
+        last_emit = [0.0]
+
+        def progress(done: int, _total: int) -> None:
+            now = time.time()
+            if now - last_emit[0] < 0.25:
+                return
+            last_emit[0] = now
+            self.result.emit({
+                "events": [{"type": "update_progress", "done": int(done), "total": int(total)}],
+                "snapshot": self.engine.snapshot(),
+            })
+
+        try:
+            apply_cmd = pulse_update.prepare_update(info, BASE_DIR, progress=progress)
+        except pulse_update.UpdateError as exc:
+            return {"type": "update_error", "message": str(exc)}
+        except Exception:  # noqa: BLE001
+            return {"type": "update_error", "message": "Не удалось подготовить обновление"}
+        return {"type": "update_ready", "version": str(info.get("latest") or ""), "apply_cmd": apply_cmd}
+
     def run(self) -> None:
         # первый опрос — сразу
         force = True
+        next_update_at = time.time() + 20.0  # первая автоматическая проверка обновлений — после старта
         while not self._stop.is_set():
             # сбрасываем сигнал до обработки команд: команда, пришедшая во время опроса,
             # не потеряется, а сразу разбудит ожидание в конце круга
             self._wake.clear()
+            pending: list[dict] = []
             for cmd in self._drain():
                 name = cmd[0]
                 if name == "setting":
@@ -395,6 +437,10 @@ class Worker(QThread):
                     else:
                         self.engine.status_valid_until = 0
                     force = True
+                elif name == "update_check":
+                    pending.append(self._check_update(bool(cmd[1]) if len(cmd) > 1 else False))
+                elif name == "update_install":
+                    pending.append(self._install_update(cmd[1] if len(cmd) > 1 else None))
             if self._stop.is_set():
                 break
             try:
@@ -404,6 +450,13 @@ class Worker(QThread):
             force = False
             if self._stop.is_set():
                 break
+            # плановая проверка обновлений (если включена в настройках)
+            now = time.time()
+            if now >= next_update_at:
+                next_update_at = now + pulse_update.CHECK_INTERVAL
+                if self.engine.settings.get("auto_update", True):
+                    pending.append(self._check_update(False))
+            events = pending + events
             snap = self.engine.snapshot()
             key = repr({k: v for k, v in snap.items() if k not in ("left", "left_text")})
             if events or key != self._last_key:
@@ -2556,6 +2609,12 @@ class MainWindow(QWidget):
         self._last_footer = ""
         self._last_tray_status = ""
         self._login_note: QLabel | None = None
+        # автообновление: idle → checking → available → downloading → installing
+        self._update_state = "idle"
+        self._update_info: dict | None = None
+        self._update_error = ""
+        self._update_progress: tuple[int, int] = (0, 0)
+        self._update_notified = ""
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
@@ -2847,7 +2906,9 @@ class MainWindow(QWidget):
         self.row_sound = ToggleRow("Звук", "сигнал при получении", "♪", ICON3)
         self.row_min = ToggleRow("Запускать свёрнутым в трей", "при автозапуске с Windows", "▢", ICON4)
         self.row_autostart = ToggleRow("Автозапуск с Windows", "стартует при входе в систему", "↻", ICON5)
-        self._toggle_rows = [self.row_auto, self.row_notify, self.row_sound, self.row_min, self.row_autostart]
+        self.row_upd = ToggleRow("Автообновление", "проверять новые версии на GitHub", "⬇", ICON2)
+        self._toggle_rows = [self.row_auto, self.row_notify, self.row_sound, self.row_min, self.row_autostart,
+                             self.row_upd]
         for row in self._toggle_rows:
             sp.addWidget(row)
         self.row_auto.toggled.connect(lambda v: self.worker.command("setting", "auto_claim", v))
@@ -2855,10 +2916,29 @@ class MainWindow(QWidget):
         self.row_sound.toggled.connect(lambda v: self.worker.command("setting", "sound", v))
         self.row_min.toggled.connect(lambda v: self.worker.command("setting", "start_minimized", v))
         self.row_autostart.toggled.connect(self._toggle_autostart)
+        self.row_upd.toggled.connect(self._toggle_auto_update)
         # выбор темы оформления
         self.theme_row = ThemeRow(THEME)
         self.theme_row.picked.connect(self._set_theme)
         sp.addWidget(self.theme_row)
+        # строка обновлений: версия, статус и кнопка «Проверить» / «Установить»
+        self.update_box = QWidget()
+        ub = QHBoxLayout(self.update_box)
+        ub.setContentsMargins(2, 4, 2, 4)
+        ub.setSpacing(8)
+        self.update_label = QLabel("")
+        self.update_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.update_label.setWordWrap(True)
+        self.update_label.setStyleSheet(f"color: {TEXT_DIM}; font: 10px '{FONT}'; background: transparent;")
+        ub.addWidget(self.update_label, 1)
+        self.btn_update = QPushButton("Проверить")
+        self.btn_update.setObjectName("ghost")
+        self.btn_update.setFixedSize(104, 30)
+        self.btn_update.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update.clicked.connect(self._update_clicked)
+        ub.addWidget(self.btn_update, 0, Qt.AlignmentFlag.AlignVCenter)
+        sp.addWidget(self.update_box)
         self.settings_panel.hide()
         root.addSpacing(8)
         root.addWidget(self.settings_panel)
@@ -2908,6 +2988,7 @@ class MainWindow(QWidget):
             """
         )
         self._build_mini()
+        self._refresh_update_ui()
 
     def _build_mini(self) -> None:
         """Создаёт (или пересоздаёт после смены темы) компактную панель."""
@@ -2954,6 +3035,8 @@ class MainWindow(QWidget):
         self.act_poll.triggered.connect(self._poll_now)
         self.act_site = QAction("Открыть сайт", menu)
         self.act_site.triggered.connect(self._site_clicked)
+        self.act_update = QAction("Проверить обновления", menu)
+        self.act_update.triggered.connect(self._update_clicked)
         self.act_quit = QAction("Выход", menu)
         self.act_quit.triggered.connect(self._quit)
         menu.addAction(self.act_status)
@@ -2963,12 +3046,14 @@ class MainWindow(QWidget):
         menu.addAction(self.act_claim)
         menu.addAction(self.act_poll)
         menu.addAction(self.act_site)
+        menu.addAction(self.act_update)
         menu.addSeparator()
         menu.addAction(self.act_quit)
         self._tray_menu = menu
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
         self.tray.show()
+        self._refresh_update_ui()
 
     # ------------------------------------------------------------ окно/трей
     def showEvent(self, event) -> None:  # noqa: N802
@@ -3347,6 +3432,127 @@ class MainWindow(QWidget):
         self._footer_flash_until = time.time() + 4.0
         self.footer.setText(text)
 
+    # ------------------------------------------------------------ автообновление
+    def _toggle_auto_update(self, enabled: bool) -> None:
+        self.worker.command("setting", "auto_update", enabled)
+        if enabled and self._update_state in ("idle", "latest", "error"):
+            # включили автообновление — проверяем сразу, не дожидаясь планового часа
+            self._check_updates_now(False)
+
+    def _update_clicked(self) -> None:
+        """Кнопка «Проверить»/«Установить» в настройках и пункт трея."""
+        info = self._update_info or {}
+        if self._update_state == "available" and info.get("newer") is True:
+            self._install_update()
+        else:
+            self._check_updates_now(True)
+
+    def _check_updates_now(self, manual: bool = True) -> None:
+        if self._update_state in ("checking", "downloading", "installing"):
+            return
+        if manual:
+            self._update_state = "checking"
+            self._update_error = ""
+            self._refresh_update_ui()
+        self.worker.command("update_check", bool(manual))
+
+    def _install_update(self) -> None:
+        info = self._update_info
+        if not isinstance(info, dict) or info.get("newer") is not True:
+            return
+        if not FROZEN:
+            self._update_error = "Обновление доступно только для exe-сборки"
+            self._refresh_update_ui()
+            self._flash_footer(self._update_error)
+            return
+        if self._update_state in ("checking", "downloading", "installing"):
+            return
+        latest = str(info.get("latest") or "")
+        ans = QMessageBox.question(
+            self, "Pulse Bonus",
+            f"Установить обновление {latest}?\n\n"
+            "Программа скачает сборку с GitHub, проверит контрольную сумму, закроется, "
+            "обновит файлы и запустится заново. Настройки, история и вход сохранятся.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        size = info.get("size") if isinstance(info.get("size"), int) else 0
+        self._update_state = "downloading"
+        self._update_error = ""
+        self._update_progress = (0, int(size or 0))
+        self._refresh_update_ui()
+        self.worker.command("update_install", dict(info))
+
+    def _refresh_update_ui(self) -> None:
+        label = getattr(self, "update_label", None)
+        btn = getattr(self, "btn_update", None)
+        if label is None or btn is None:
+            return
+        act = getattr(self, "act_update", None)
+        state = self._update_state
+        ver = pulse_update.APP_VERSION
+        info = self._update_info or {}
+        latest = str(info.get("latest") or "")
+        can_install = bool(FROZEN and latest and info.get("newer") is True
+                           and info.get("zip_url") and info.get("sha_url"))
+        err = self._update_error
+        color, tip = TEXT_DIM, ""
+        if state == "checking":
+            text, btn_text, btn_on = "Проверяю обновления…", "Проверка…", False
+            act_text, act_on = "Проверяю обновления…", False
+        elif state == "downloading":
+            done, total = self._update_progress
+            if total > 0:
+                pct = max(0, min(100, int(done * 100 / total)))
+                text = f"Скачиваю обновление… {pct}%"
+            else:
+                text = f"Скачано {done // 1024} КБ…"
+            btn_text, btn_on = "Загрузка…", False
+            act_text, act_on = "Загрузка обновления…", False
+        elif state == "installing":
+            text, btn_text, btn_on = "Устанавливаю обновление…", "Устанавливаю…", False
+            act_text, act_on = "Устанавливаю обновление…", False
+        elif state == "available" and latest:
+            text = f"Доступна версия {latest}"
+            btn_text, act_text = "Установить", f"Установить обновление {latest}"
+            btn_on = act_on = can_install
+            if err:
+                text, color, tip = f"Ошибка обновления: {err}", ROSE, err
+            elif not can_install:
+                tip = "Обновление доступно только для exe-сборки" if not FROZEN \
+                    else "В релизе нет подходящих файлов обновления"
+        elif state == "latest":
+            text = f"Версия {ver} · последняя"
+            btn_text, btn_on = "Проверить", True
+            act_text, act_on = "Проверить обновления", True
+        elif state == "error":
+            text = f"Обновление: {err}" if err else "Не удалось проверить обновления"
+            color, tip = ROSE, err
+            btn_text, btn_on = "Проверить", True
+            act_text, act_on = "Проверить обновления", True
+        else:
+            text = f"Версия {ver} · обновления ещё не проверялись"
+            btn_text, btn_on = "Проверить", True
+            act_text, act_on = "Проверить обновления", True
+            if err:
+                text, color, tip = f"Обновление: {err}", ROSE, err
+        if label.text() != text:
+            label.setText(text)
+            # текст стал длиннее/короче — пересчитываем высоту окна, если настройки открыты
+            if self.titlebar.btn_gear.isChecked() and not self._mini_mode:
+                QTimer.singleShot(0, self._fit)
+        label.setStyleSheet(f"color: {color}; font: 10px '{FONT}'; background: transparent;")
+        label.setToolTip(tip)
+        btn.setText(btn_text)
+        btn.setEnabled(btn_on)
+        btn.setToolTip(tip)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor if btn_on else Qt.CursorShape.ArrowCursor)
+        if act is not None:
+            act.setText(act_text)
+            act.setEnabled(act_on)
+
     # ------------------------------------------------------------ действия
     def _claim_now(self) -> None:
         if self._claiming_ui:
@@ -3455,6 +3661,22 @@ class MainWindow(QWidget):
                                  "Войди на pulsevisuals.pro в Chrome — программа сама подхватит сессию.", "error")
             elif kind == "error":
                 self._claiming_ui = False
+            elif kind == "update_check":
+                self._on_update_check(ev)
+            elif kind == "update_progress":
+                self._update_progress = (int(ev.get("done") or 0), int(ev.get("total") or 0))
+                self._update_state = "downloading"
+                self._refresh_update_ui()
+            elif kind == "update_ready":
+                self._on_update_ready(ev)
+            elif kind == "update_error":
+                msg = str(ev.get("message") or "Не удалось обновить")
+                self._update_error = msg
+                info = self._update_info or {}
+                # при ошибке установки предложение обновиться остаётся, если данные релиза ещё годны
+                self._update_state = "available" if info.get("newer") is True and info.get("zip_url") else "error"
+                self._flash_footer(msg)
+                self._refresh_update_ui()
         # любой пришедший снапшот означает, что цикл опроса завершился: «Забираю…» больше не актуально
         if not snap.get("claiming"):
             self._claiming_ui = False
@@ -3465,6 +3687,61 @@ class MainWindow(QWidget):
         self._apply_snapshot(snap)
         if burst_power is not None:
             self._play_burst(burst_power)
+
+    def _on_update_check(self, ev: dict) -> None:
+        manual = bool(ev.get("manual"))
+        if ev.get("ok"):
+            self._update_error = ""
+            if ev.get("newer") is True:
+                self._update_info = {
+                    "latest": ev.get("latest"), "tag": ev.get("tag") or "", "newer": True,
+                    "zip_url": ev.get("zip_url") or "", "sha_url": ev.get("sha_url") or "",
+                    "size": ev.get("size") if isinstance(ev.get("size"), int) else 0,
+                }
+                self._update_state = "available"
+                latest = str(ev.get("latest") or "")
+                if latest and self._update_notified != latest:
+                    # уведомляем один раз на версию: фоновые проверки каждые 6 часов не должны спамить
+                    self._update_notified = latest
+                    self._notify("Pulse · обновление",
+                                 f"Доступна версия {latest}. Меню трея → «Установить обновление».", "ready")
+                if manual:
+                    self._flash_footer(f"Доступна версия {latest}")
+            else:
+                self._update_info = None
+                self._update_state = "latest"
+                if manual:
+                    self._flash_footer("Установлена последняя версия")
+        else:
+            msg = str(ev.get("message") or "Не удалось проверить обновления")
+            if manual:
+                self._update_error = msg
+                self._update_state = "error"
+                self._flash_footer(msg)
+            elif self._update_state != "available":
+                # фоновая ошибка не должна перебивать уже найденное обновление
+                self._update_error = msg
+                self._update_state = "error"
+        self._refresh_update_ui()
+
+    def _on_update_ready(self, ev: dict) -> None:
+        apply_cmd = str(ev.get("apply_cmd") or "")
+        try:
+            pulse_update.launch_updater(apply_cmd, os.getpid())
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc) if isinstance(exc, pulse_update.UpdateError) else "Не удалось запустить обновление"
+            info = self._update_info or {}
+            self._update_error = msg
+            self._update_state = "available" if info.get("newer") is True else "error"
+            self._flash_footer(msg)
+            self._refresh_update_ui()
+            return
+        self._update_state = "installing"
+        self._update_error = ""
+        self._refresh_update_ui()
+        self._flash_footer("Обновление готово — перезапускаюсь…")
+        # даём интерфейсу показать статус и мягко выходим; apply.cmd дождётся выхода процесса
+        QTimer.singleShot(700, self._quit)
 
     def _notify(self, title: str, text: str, kind: str) -> None:
         settings = self.snapshot.get("settings") or {}
@@ -3509,6 +3786,7 @@ class MainWindow(QWidget):
         self.row_sound.set_value(bool(settings.get("sound", True)))
         self.row_min.set_value(bool(settings.get("start_minimized", True)))
         self.row_autostart.set_value(autostart_enabled())
+        self.row_upd.set_value(bool(settings.get("auto_update", True)))
 
         # «Нужен вход»: вместо набора карточек — инструкция и кнопки действий
         need_login = bool(snap.get("need_login"))
@@ -3874,6 +4152,12 @@ def main() -> int:
             )
         return 0
 
+    # остатки прошлых обновлений (update\<версия>) больше не нужны
+    try:
+        pulse_update.cleanup_staging(BASE_DIR)
+    except Exception:
+        pass
+
     engine = BonusEngine(BASE_DIR)
 
     # первый запуск: включаем автозапуск с Windows сами
@@ -3924,6 +4208,10 @@ def main() -> int:
 
     worker.start()
     minimized = "--minimized" in sys.argv or "--autostart" in sys.argv
+    if "--updated" in sys.argv:
+        # процесс перезапущен скриптом обновления после замены файлов
+        QTimer.singleShot(600, lambda: window._flash_footer(
+            f"Обновление установлено · версия {pulse_update.APP_VERSION}"))
     if not minimized:
         window.show()
     # если запущено свёрнутым, но пользователь отключил «Запускать свёрнутым» — всё равно в трее

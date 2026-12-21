@@ -38,10 +38,11 @@ DEFAULT_SETTINGS = {
     "notify": True,
     "sound": True,
     "start_minimized": True,
+    "auto_update": True,
     "theme": "violet",
 }
 
-_BOOL_SETTINGS = ("auto_claim", "notify", "sound", "start_minimized")
+_BOOL_SETTINGS = ("auto_claim", "notify", "sound", "start_minimized", "auto_update")
 _THEME_RE = re.compile(r"^[a-z0-9_-]{1,24}$")
 MAX_HISTORY_STORED = 50
 MAX_STATE_FILE_BYTES = 256 * 1024
