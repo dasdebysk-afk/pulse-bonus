@@ -379,8 +379,12 @@ class BonusEngine:
     def _save_tokens(self) -> None:
         try:
             payload = json.dumps({"access": self.api.access, "refresh": self.api.refresh}).encode("utf-8")
-            with open(self.secrets_path, "wb") as fh:
-                fh.write(dpapi_protect(payload, self.entropy))
+            blob = dpapi_protect(payload, self.entropy)
+            # атомарная запись: при сбое не оставляем обрезанный/пустой файл с сессией
+            tmp = self.secrets_path + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(blob)
+            os.replace(tmp, self.secrets_path)
             self._saved_tokens = (self.api.access, self.api.refresh)
         except Exception:
             pass

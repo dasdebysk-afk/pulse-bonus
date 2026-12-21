@@ -32,7 +32,9 @@ from PySide6.QtWidgets import (
     QMenu, QMessageBox, QPushButton, QScrollArea, QSizeGrip, QSizePolicy, QSystemTrayIcon,
     QVBoxLayout, QWidget,
 )
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+from PySide6.QtWebEngineCore import (
+    QWebEnginePage, QWebEngineProfile, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
+)
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
 from pulse_engine import BonusEngine, DAY, fmt_hms, fmt_money, RARITY_RU, HISTORY_LIMIT
@@ -1844,11 +1846,99 @@ class DragFrame(QFrame):
         self._off = None
 
 
+WEB_SCHEMES = ("http", "https")
+
+
+class WebRequestGuard(QWebEngineUrlRequestInterceptor):
+    """Пропускает только http(s) и безопасные встроенные схемы.
+
+    Режет file:, qrc:, ftp:, chrome:, devtools: и прочее, чем чужой сайт мог бы
+    попытаться прочитать локальные файлы приложения/диска.
+    """
+
+    ALLOWED = {"http", "https", "ws", "wss", "data", "blob", "about"}
+
+    def interceptRequest(self, info) -> None:  # noqa: N802
+        try:
+            scheme = (info.requestUrl().scheme() or "").lower()
+            if scheme not in self.ALLOWED:
+                info.block(True)
+        except Exception:
+            try:
+                info.block(True)
+            except Exception:
+                pass
+
+
+def harden_web_settings(settings: QWebEngineSettings) -> None:
+    """Выключает всё, что сайту во встроенном браузере не нужно и бывает опасным."""
+    wa = QWebEngineSettings.WebAttribute
+    for attr in (
+        wa.JavascriptCanOpenWindows,          # всплывающие окна
+        wa.JavascriptCanAccessClipboard,      # чтение буфера обмена
+        wa.JavascriptCanPaste,                # вставка в поле без спроса
+        wa.LocalContentCanAccessRemoteUrls,   # локальный контент → интернет
+        wa.LocalContentCanAccessFileUrls,     # локальный контент → файлы
+        wa.AllowRunningInsecureContent,       # http внутри https
+        wa.AllowGeolocationOnInsecureOrigins,
+        wa.HyperlinkAuditingEnabled,          # «звонки» по ссылкам
+        wa.PluginsEnabled,
+        wa.PdfViewerEnabled,
+        wa.ScreenCaptureEnabled,
+        wa.AllowWindowActivationFromJavaScript,
+        wa.NavigateOnDropEnabled,
+        wa.FullScreenSupportEnabled,          # сайт не развернётся на весь экран
+    ):
+        try:
+            settings.setAttribute(attr, False)
+        except Exception:
+            pass
+
+
 class WebPage(QWebEnginePage):
-    """Страница, которая открывает новые окна (target=_blank) в этом же виде."""
+    """Страница с ограничениями: только http(s), без попапов и опасных разрешений."""
+
+    def __init__(self, profile: QWebEngineProfile, parent=None) -> None:
+        super().__init__(profile, parent)
+        # камера, микрофон, геолокация, уведомления, захват экрана, буфер, шрифты — всегда отказ
+        self.featurePermissionRequested.connect(self._deny_feature)
+        try:
+            self.permissionRequested.connect(self._deny_permission)
+        except Exception:
+            pass
+
+    def _deny_feature(self, origin: QUrl, feature) -> None:  # noqa: N802
+        try:
+            self.setFeaturePermission(
+                origin, feature, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser
+            )
+        except Exception:
+            pass
+
+    def _deny_permission(self, permission) -> None:  # noqa: N802
+        try:
+            permission.deny()
+        except Exception:
+            pass
 
     def createWindow(self, _type):  # noqa: N802
-        return self
+        # target=_blank и вкладки открываем в этом же виде; отдельные окна и JS-попапы — нет
+        if _type in (
+            QWebEnginePage.WebWindowType.WebBrowserTab,
+            QWebEnginePage.WebWindowType.WebBrowserBackgroundTab,
+        ):
+            return self
+        return None
+
+    def acceptNavigationRequest(self, url: QUrl, navigation_type, is_main_frame: bool) -> bool:  # noqa: N802
+        scheme = (url.scheme() or "").lower()
+        if is_main_frame:
+            # основное окно — только http/https (about:blank допускаем для пустой страницы)
+            if scheme in WEB_SCHEMES:
+                return True
+            return scheme == "about" and url.toString() == "about:blank"
+        # подкадры: сетевые схемы и обычные data/blob/about, без file:/qrc: и т.п.
+        return scheme in WEB_SCHEMES or scheme in ("data", "blob", "about")
 
 
 class BrowserPage(QFrame):
@@ -1863,6 +1953,7 @@ class BrowserPage(QFrame):
         self._loading = False
         self.view: QWebEngineView | None = None
         self.profile: QWebEngineProfile | None = None
+        self._guard: WebRequestGuard | None = None
         self._lay = QVBoxLayout(self)
         self._lay.setContentsMargins(1, 1, 1, 1)
         self._lay.setSpacing(0)
@@ -1972,10 +2063,14 @@ class BrowserPage(QFrame):
         profile.setPersistentCookiesPolicy(
             QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies
         )
+        harden_web_settings(profile.settings())
+        self._guard = WebRequestGuard(profile)
+        profile.setUrlRequestInterceptor(self._guard)
         self.profile = profile
         page = WebPage(profile, self)
         view = QWebEngineView(self)
         view.setPage(page)
+        harden_web_settings(view.settings())
         view.setStyleSheet(f"background: {WEBVIEW_BG};")
         view.urlChanged.connect(self._on_url)
         view.loadProgress.connect(self._on_progress)
@@ -2054,6 +2149,7 @@ class BrowserPage(QFrame):
             self._error_box.deleteLater()
             self._error_box = None
             self._error_btn = None
+        self._guard = None
         if self.profile is not None:
             self.profile.deleteLater()
             self.profile = None
@@ -2070,8 +2166,11 @@ class BrowserPage(QFrame):
             self.view.reload()
 
     def _open_external(self) -> None:
-        if self.view is not None:
-            QDesktopServices.openUrl(self.view.url() if self.view.url().isValid() else QUrl(URL))
+        # во внешний браузер отдаём только http(s): никаких file:/javascript: и т.п.
+        u = self.view.url() if self.view is not None else QUrl(URL)
+        if not u.isValid() or (u.scheme() or "").lower() not in WEB_SCHEMES:
+            u = QUrl(URL)
+        QDesktopServices.openUrl(u)
 
     def _on_url(self, url: QUrl) -> None:
         self._url = url.toString()
@@ -2690,6 +2789,10 @@ class MainWindow(QWidget):
         """Открывает страницу во встроенном браузере и разворачивает окно под неё."""
         if self._quitting:
             return
+        qu = QUrl(url)
+        if not qu.isValid() or (qu.scheme() or "").lower() not in WEB_SCHEMES:
+            return  # только http(s): file:/javascript:/data: и т.п. не открываем
+        url = qu.toString()
         if self.burst is not None:
             self.burst.stop()
         try:
@@ -2957,7 +3060,9 @@ class MainWindow(QWidget):
             self._open_browser(URL)
 
     def _open_external(self, url: str) -> None:
-        QDesktopServices.openUrl(QUrl(url))
+        u = QUrl(url)
+        if u.isValid() and (u.scheme() or "").lower() in WEB_SCHEMES:
+            QDesktopServices.openUrl(u)
 
     def _toggle_history(self) -> None:
         if self._browser_mode:
@@ -3355,6 +3460,18 @@ class MainWindow(QWidget):
 
 
 # ====================================================================== запуск
+def _harden_qt_env() -> None:
+    """Убирает включённую извне удалённую отладку WebEngine до старта Qt."""
+    os.environ.pop("QTWEBENGINE_REMOTE_DEBUGGING", None)
+    flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    if flags:
+        bad = ("--remote-debugging-port", "--remote-debugging-address", "--remote-allow-origins")
+        parts = flags.split()
+        kept = [f for f in parts if not f.lower().startswith(bad)]
+        if len(kept) != len(parts):
+            os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(kept)
+
+
 def ensure_single_instance(app: QApplication) -> tuple[QLockFile | None, QLocalServer | None, bool]:
     """Возвращает (lock, server, shown_existing). Если лок не взят, просит первый экземпляр показать окно."""
     lock = QLockFile(os.path.join(os.environ.get("TEMP", BASE_DIR), "PulseBonus.lock"))
@@ -3373,6 +3490,8 @@ def ensure_single_instance(app: QApplication) -> tuple[QLockFile | None, QLocalS
         return None, None, shown
     QLocalServer.removeServer("PulseBonusShow")
     server = QLocalServer()
+    # канал доступен только текущему пользователю Windows, а не всем на машине
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
     server.listen("PulseBonusShow")
     return lock, server, False
 
@@ -3384,6 +3503,7 @@ def main() -> int:
     except Exception:
         pass
 
+    _harden_qt_env()
     app = QApplication(sys.argv)
     app.setApplicationName("PulseBonus")
     app.setQuitOnLastWindowClosed(False)
@@ -3416,13 +3536,25 @@ def main() -> int:
     window._server = server
     if server is not None:
         def on_conn() -> None:
+            want_show = False
             while server.hasPendingConnections():
                 conn = server.nextPendingConnection()
-                if conn is not None:
-                    conn.waitForReadyRead(300)
-                    conn.readAll()
-                    conn.disconnectFromServer()
-            if not window._quitting:
+                if conn is None:
+                    continue
+                got = b""
+                for _ in range(3):
+                    if conn.waitForReadyRead(150):
+                        chunk = bytes(conn.read(64))
+                        got += chunk
+                        if b"show" in got or len(got) >= 64 or not chunk:
+                            break
+                    elif conn.state() != QLocalSocket.LocalSocketState.ConnectedState:
+                        break
+                # реагируем только на родную команду «show», прочий мусор игнорируем
+                if got.strip() == b"show":
+                    want_show = True
+                conn.disconnectFromServer()
+            if want_show and not window._quitting:
                 window._show_window()
         server.newConnection.connect(on_conn)
 
